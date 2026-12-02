@@ -17,9 +17,11 @@ on:
         default: nightly
         type: string
 
-# Publishing a release and its assets needs more than the read-only default token.
+# Publishing a release and its assets needs more than the read-only default token. The image
+# published from the x86_64-musl job also writes a package.
 permissions:
   contents: write
+  packages: write
 
 # A re-pushed tag or a second dispatch supersedes the run in flight for the same ref.
 concurrency:
@@ -85,6 +87,10 @@ jobs:
     needs: [lint]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    env:
+      # A tag push releases that tag; a dispatch releases to the name given in the `release` input;
+      # any other push releases to nightly.
+      TAG: ${{ github.ref_type == 'tag' && github.ref_name || (github.event_name == 'workflow_dispatch' && inputs.release) || 'nightly' }}
     strategy:
       fail-fast: false
       matrix:
@@ -218,10 +224,6 @@ jobs:
 
       - name: Release
         if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
-        env:
-          # A tag push releases that tag; a dispatch releases to the name given in the `release`
-          # input; any other push releases to nightly.
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || (github.event_name == 'workflow_dispatch' && inputs.release) || 'nightly' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
@@ -234,3 +236,46 @@ jobs:
           # A nightly is a moving target, not a real release: keep it from being marked as the
           # repo's "Latest" so it never shadows the latest `v*` tag.
           make_latest: ${{ github.ref_type == 'tag' }}
+
+      # The image mirrors the x86_64 musl binary, so build it here once that artifact is published
+      # rather than in a separate workflow that would wait on every other target.
+      - name: Set up QEMU
+        if: ${{ matrix.target == 'x86_64-unknown-linux-musl' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        if: ${{ matrix.target == 'x86_64-unknown-linux-musl' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GitHub Container Registry
+        if: ${{ matrix.target == 'x86_64-unknown-linux-musl' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        if: ${{ matrix.target == 'x86_64-unknown-linux-musl' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          # `nightly` moves with every push to main; a `v*` tag also gets its version tags.
+          tags: |
+            type=raw,value=nightly,enable=${{ startsWith(env.TAG, 'nightly') }}
+            type=semver,pattern={{version}},enable=${{ startsWith(env.TAG, 'v') }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ startsWith(env.TAG, 'v') }}
+
+      - name: Build and push image
+        if: ${{ matrix.target == 'x86_64-unknown-linux-musl' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # The Dockerfile downloads the x86_64 musl binary from the release this image mirrors.
+          build-args: |
+            VERSION=${{ env.TAG }}
