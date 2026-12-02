@@ -100,8 +100,34 @@ Options:
   -t, --to <TO>            Address of the remote server to expose local ports to [env: BORE_SERVER=]
   -p, --port <PORT>        Optional port on the remote server to select [default: 0]
   -s, --secret <SECRET>    Optional secret for authentication [env: BORE_SECRET]
+      --proxy <PROXY>      Optional HTTP proxy to reach the server [env: BORE_PROXY]
+      --tls                Connect to the server over TLS [env: BORE_TLS]
+      --tls-host <HOST>    SNI / certificate hostname for TLS [env: BORE_TLS_HOST]
+      --path <PATH>        HTTP path of the server's control endpoint [env: BORE_PATH] [default: /bore]
   -h, --help               Print help
 ```
+
+### Behind a TLS Reverse Proxy
+
+The control connection starts as an HTTP/1.1 upgrade request (`GET /bore` with `Upgrade: bore`), and the server replies with `101 Switching Protocols`. Because it is an ordinary HTTP request, the server can run behind a reverse proxy and does not need its control port exposed to the internet:
+
+```shell
+# server side, reachable only from the proxy
+bore server
+
+# client side, through the proxy on port 443
+bore local 5000 --to relay.example.com:443 --tls
+```
+
+With a reverse proxy such as Caddy, the control endpoint is a normal route:
+
+```caddyfile
+handle /bore {
+    reverse_proxy bore:7835
+}
+```
+
+The `--tls` flag validates the certificate against the system trust store, `--tls-host` overrides the name used for SNI and validation (useful when connecting to an IP address), and `--proxy` routes the connection through an HTTP `CONNECT` proxy. Set `--path` if the proxy mounts the endpoint somewhere other than `/bore`.
 
 ### Self-Hosting
 

@@ -52,6 +52,10 @@ enum Command {
         /// SNI / certificate hostname to use for TLS, defaults to the `--to` host.
         #[clap(long, env = "BORE_TLS_HOST")]
         tls_host: Option<String>,
+
+        /// HTTP path of the server's control endpoint.
+        #[clap(long, env = "BORE_PATH", default_value = bore_cli::upgrade::DEFAULT_PATH)]
+        path: String,
     },
 
     /// Runs the remote proxy server.
@@ -90,9 +94,11 @@ async fn run(command: Command) -> Result<()> {
             proxy,
             tls,
             tls_host,
+            path,
         } => {
             let proxy = proxy.as_deref().map(Proxy::parse).transpose()?;
-            let connect = parse_connect_config(&to, CONTROL_PORT, proxy, tls, tls_host);
+            let mut connect = parse_connect_config(&to, CONTROL_PORT, proxy, tls, tls_host);
+            connect.path = path;
             let client =
                 Client::new(&local_host, local_port, connect, port, secret.as_deref()).await?;
             client.listen().await?;

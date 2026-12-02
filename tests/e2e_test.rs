@@ -118,6 +118,8 @@ async fn very_long_frame() -> Result<()> {
 
     spawn_server(None).await;
     let mut attacker = TcpStream::connect(("localhost", CONTROL_PORT)).await?;
+    // Complete the upgrade, then send an oversized frame.
+    bore_cli::upgrade::client(&mut attacker, "localhost", "/bore").await?;
 
     // Slowly send a very long frame.
     for _ in 0..10 {

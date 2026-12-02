@@ -12,7 +12,8 @@ use tracing::{info, info_span, warn, Instrument};
 use uuid::Uuid;
 
 use crate::auth::Authenticator;
-use crate::shared::{ClientMessage, Delimited, ServerMessage, CONTROL_PORT};
+use crate::shared::{ClientMessage, Delimited, ServerMessage, CONTROL_PORT, NETWORK_TIMEOUT};
+use crate::upgrade;
 
 /// State structure for the server.
 pub struct Server {
@@ -115,7 +116,21 @@ impl Server {
         }
     }
 
-    async fn handle_connection(&self, stream: TcpStream) -> Result<()> {
+    async fn handle_connection(&self, mut stream: TcpStream) -> Result<()> {
+        // Every connection starts as an HTTP/1.1 upgrade request, so the
+        // control port can sit behind an ordinary reverse proxy.
+        match timeout(NETWORK_TIMEOUT, upgrade::server(&mut stream)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(%err, "connection upgrade failed");
+                return Ok(());
+            }
+            Err(_) => {
+                warn!("timed out waiting for the connection upgrade");
+                return Ok(());
+            }
+        }
+
         let mut stream = Delimited::new(stream);
         if let Some(auth) = &self.auth {
             if let Err(err) = auth.server_handshake(&mut stream).await {

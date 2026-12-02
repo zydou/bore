@@ -21,3 +21,4 @@ pub mod connect;
 pub mod proxy;
 pub mod server;
 pub mod shared;
+pub mod upgrade;

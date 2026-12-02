@@ -1,9 +1,9 @@
 //! Connection helpers for the `bore` client.
 //!
 //! A client can reach the server directly or through an HTTP CONNECT proxy,
-//! optionally wrapping the resulting connection in TLS. TLS is useful when the
-//! server's control port is only reachable through a TLS-terminating reverse
-//! proxy (for example on port 443) instead of being exposed directly.
+//! optionally wrapping the resulting connection in TLS. The control connection
+//! is then upgraded with an HTTP/1.1 `Upgrade` request, so the server can sit
+//! behind an ordinary HTTP reverse proxy instead of exposing its control port.
 
 use std::sync::Arc;
 
@@ -17,6 +17,7 @@ use tokio_util::either::Either;
 
 use crate::proxy::Proxy;
 use crate::shared::NETWORK_TIMEOUT;
+use crate::upgrade;
 
 /// A client transport that is either a plain TCP stream or a TLS stream on top
 /// of one.
@@ -39,6 +40,9 @@ pub struct ConnectConfig {
 
     /// Optional SNI / certificate hostname override. Defaults to `host`.
     pub tls_host: Option<String>,
+
+    /// Path of the server's control endpoint.
+    pub path: String,
 }
 
 impl ConnectConfig {
@@ -56,6 +60,7 @@ impl ConnectConfig {
             proxy,
             tls,
             tls_host,
+            path: upgrade::DEFAULT_PATH.to_string(),
         }
     }
 
@@ -63,23 +68,47 @@ impl ConnectConfig {
     fn server_name(&self) -> &str {
         self.tls_host.as_deref().unwrap_or(&self.host)
     }
+
+    /// The value of the `Host` header sent with the upgrade request.
+    fn host_header(&self) -> String {
+        let name = self.server_name();
+        let name = if name.contains(':') && !name.starts_with('[') {
+            format!("[{name}]")
+        } else {
+            name.to_string()
+        };
+        if self.port == 443 {
+            name
+        } else {
+            format!("{name}:{}", self.port)
+        }
+    }
 }
 
-/// Connect to the server, optionally through a proxy and over TLS.
+/// Connect to the server and upgrade the connection to the control protocol.
 pub async fn connect(config: &ConnectConfig) -> Result<Stream> {
     let tcp = connect_tcp(&config.host, config.port, config.proxy.as_ref()).await?;
-    if !config.tls {
-        return Ok(Either::Left(tcp));
-    }
+    let mut stream = if config.tls {
+        let connector = tls_connector()?;
+        let server_name = ServerName::try_from(config.server_name().to_string())
+            .context("invalid TLS server name")?;
+        let stream = timeout(NETWORK_TIMEOUT, connector.connect(server_name, tcp))
+            .await
+            .context("TLS handshake timed out")?
+            .context("TLS handshake failed")?;
+        Either::Right(stream)
+    } else {
+        Either::Left(tcp)
+    };
 
-    let connector = tls_connector()?;
-    let server_name = ServerName::try_from(config.server_name().to_string())
-        .context("invalid TLS server name")?;
-    let stream = timeout(NETWORK_TIMEOUT, connector.connect(server_name, tcp))
-        .await
-        .context("TLS handshake timed out")?
-        .context("TLS handshake failed")?;
-    Ok(Either::Right(stream))
+    timeout(
+        NETWORK_TIMEOUT,
+        upgrade::client(&mut stream, &config.host_header(), &config.path),
+    )
+    .await
+    .context("control connection upgrade timed out")?
+    .context("control connection upgrade failed")?;
+    Ok(stream)
 }
 
 /// Open a TCP connection to the destination, through the proxy if one is set.
@@ -197,5 +226,17 @@ mod tests {
     fn tls_host_left_unset_for_dns_names() {
         let cfg = parse_connect_config("relay.example.com:443", 7835, None, true, None);
         assert_eq!(cfg.tls_host, None);
+    }
+
+    #[test]
+    fn host_header_omits_the_default_tls_port() {
+        let cfg = parse_connect_config("relay.example.com:443", 7835, None, true, None);
+        assert_eq!(cfg.host_header(), "relay.example.com");
+    }
+
+    #[test]
+    fn host_header_keeps_non_default_ports() {
+        let cfg = parse_connect_config("relay.example.com:8443", 7835, None, true, None);
+        assert_eq!(cfg.host_header(), "relay.example.com:8443");
     }
 }
