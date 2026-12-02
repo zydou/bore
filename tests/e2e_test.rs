@@ -22,10 +22,23 @@ lazy_static! {
     static ref SERIAL_GUARD: Mutex<()> = Mutex::new(());
 }
 
-/// Spawn the server, giving some time for its listeners to start.
+/// Spawn the server and wait until its control port accepts connections.
+///
+/// Tests share the fixed control port, so a fixed sleep is not reliable: on a
+/// loaded machine the listener may not be bound yet when the client dials.
 async fn spawn_server(secret: Option<&str>) {
     tokio::spawn(Server::new(secret, DOMAIN).listen());
-    time::sleep(Duration::from_millis(50)).await;
+    let deadline = time::Instant::now() + Duration::from_secs(5);
+    while TcpStream::connect(("localhost", CONTROL_PORT))
+        .await
+        .is_err()
+    {
+        assert!(
+            time::Instant::now() < deadline,
+            "server did not start listening on port {CONTROL_PORT}"
+        );
+        time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Spawns a client with a randomly assigned local port, returning the listener
