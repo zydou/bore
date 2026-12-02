@@ -5,8 +5,7 @@ use bore_cli::client::Client;
 use bore_cli::connect::parse_connect_config;
 use bore_cli::proxy::Proxy;
 use bore_cli::server::Server;
-use bore_cli::shared::CONTROL_PORT;
-use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
 #[clap(author, version, about)]
@@ -28,14 +27,14 @@ enum Command {
         local_host: String,
 
         /// URL of the remote server, e.g. `https://relay.example.com/bore`.
-        /// Accepts `https://host[:port][/path]`, `http://host[:port][/path]`,
-        /// or a bare `host[:port]` for plaintext on the control port (7835).
+        /// HTTPS is required; the port defaults to 443 and the path to /bore.
         #[clap(short, long, env = "BORE_SERVER")]
         to: String,
 
-        /// Optional port on the remote server to select.
-        #[clap(short, long, default_value_t = 0)]
-        port: u16,
+        /// Tunnel name, used as the public subdomain.
+        /// A random name is generated if omitted.
+        #[clap(short, long, env = "BORE_NAME")]
+        name: Option<String>,
 
         /// Optional secret for authentication.
         #[clap(short, long, env = "BORE_SECRET", hide_env_values = true)]
@@ -49,13 +48,10 @@ enum Command {
 
     /// Runs the remote proxy server.
     Server {
-        /// Minimum accepted TCP port number.
-        #[clap(long, default_value_t = 1024, env = "BORE_MIN_PORT")]
-        min_port: u16,
-
-        /// Maximum accepted TCP port number.
-        #[clap(long, default_value_t = 65535, env = "BORE_MAX_PORT")]
-        max_port: u16,
+        /// Public domain for tunnels, e.g. `bore.example.com`.
+        /// Each tunnel is served at `https://<name>.<domain>`.
+        #[clap(long, env = "BORE_DOMAIN")]
+        domain: String,
 
         /// Optional secret for authentication.
         #[clap(short, long, env = "BORE_SECRET", hide_env_values = true)]
@@ -64,10 +60,6 @@ enum Command {
         /// IP address to bind to, clients must reach this.
         #[clap(long, default_value = "0.0.0.0")]
         bind_addr: IpAddr,
-
-        /// IP address where tunnels will listen on, defaults to --bind-addr.
-        #[clap(long)]
-        bind_tunnels: Option<IpAddr>,
     },
 }
 
@@ -78,32 +70,29 @@ async fn run(command: Command) -> Result<()> {
             local_host,
             local_port,
             to,
-            port,
+            name,
             secret,
             proxy,
         } => {
             let proxy = proxy.as_deref().map(Proxy::parse).transpose()?;
-            let connect = parse_connect_config(&to, CONTROL_PORT, proxy)?;
-            let client =
-                Client::new(&local_host, local_port, connect, port, secret.as_deref()).await?;
+            let connect = parse_connect_config(&to, proxy)?;
+            let client = Client::new(
+                &local_host,
+                local_port,
+                connect,
+                name.as_deref(),
+                secret.as_deref(),
+            )
+            .await?;
             client.listen().await?;
         }
         Command::Server {
-            min_port,
-            max_port,
+            domain,
             secret,
             bind_addr,
-            bind_tunnels,
         } => {
-            let port_range = min_port..=max_port;
-            if port_range.is_empty() {
-                Args::command()
-                    .error(ErrorKind::InvalidValue, "port range is empty")
-                    .exit();
-            }
-            let mut server = Server::new(port_range, secret.as_deref());
+            let mut server = Server::new(secret.as_deref(), &domain);
             server.set_bind_addr(bind_addr);
-            server.set_bind_tunnels(bind_tunnels.unwrap_or(bind_addr));
             server.listen().await?;
         }
     }

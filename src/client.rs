@@ -25,8 +25,11 @@ pub struct Client {
     /// Local port that is forwarded.
     local_port: u16,
 
-    /// Port that is publicly available on the remote.
-    remote_port: u16,
+    /// Name assigned to the tunnel by the server.
+    name: String,
+
+    /// Public URL of the tunnel.
+    url: String,
 
     /// Optional secret used to authenticate clients.
     auth: Option<Authenticator>,
@@ -38,7 +41,7 @@ impl Client {
         local_host: &str,
         local_port: u16,
         connect: ConnectConfig,
-        port: u16,
+        name: Option<&str>,
         secret: Option<&str>,
     ) -> Result<Self> {
         let mut stream = Delimited::new(connect_stream(&connect).await?);
@@ -47,9 +50,11 @@ impl Client {
             auth.client_handshake(&mut stream).await?;
         }
 
-        stream.send(ClientMessage::Hello(port)).await?;
-        let remote_port = match stream.recv_timeout().await? {
-            Some(ServerMessage::Hello(remote_port)) => remote_port,
+        stream
+            .send(ClientMessage::Hello(name.map(str::to_string)))
+            .await?;
+        let (name, url) = match stream.recv_timeout().await? {
+            Some(ServerMessage::Hello { name, url }) => (name, url),
             Some(ServerMessage::Error(message)) => bail!("server error: {message}"),
             Some(ServerMessage::Challenge(_)) => {
                 bail!("server requires authentication, but no client secret was provided");
@@ -57,22 +62,28 @@ impl Client {
             Some(_) => bail!("unexpected initial non-hello message"),
             None => bail!("unexpected EOF"),
         };
-        info!(remote_port, "connected to server");
-        info!("listening at {}:{}", connect.host, remote_port);
+        info!(%name, "connected to server");
+        info!("listening at {url}");
 
         Ok(Client {
             conn: Some(stream),
             connect,
             local_host: local_host.to_string(),
             local_port,
-            remote_port,
+            name,
+            url,
             auth,
         })
     }
 
-    /// Returns the port publicly available on the remote.
-    pub fn remote_port(&self) -> u16 {
-        self.remote_port
+    /// Returns the name assigned to the tunnel.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the public URL of the tunnel.
+    pub fn url(&self) -> &str {
+        &self.url
     }
 
     /// Start the client, listening for new connections.
@@ -81,7 +92,7 @@ impl Client {
         let this = Arc::new(self);
         loop {
             match conn.recv().await? {
-                Some(ServerMessage::Hello(_)) => warn!("unexpected hello"),
+                Some(ServerMessage::Hello { .. }) => warn!("unexpected hello"),
                 Some(ServerMessage::Challenge(_)) => warn!("unexpected challenge"),
                 Some(ServerMessage::Heartbeat) => (),
                 Some(ServerMessage::Connection(id)) => {

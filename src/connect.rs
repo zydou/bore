@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -37,7 +37,8 @@ pub struct ConnectConfig {
     /// Optional HTTP CONNECT proxy used to reach the server.
     pub proxy: Option<Proxy>,
 
-    /// Whether to wrap the connection in TLS.
+    /// Whether to wrap the connection in TLS. CLI connections always use TLS;
+    /// this is only `false` for integration tests against an in-process server.
     pub tls: bool,
 
     /// Path of the server's control endpoint.
@@ -45,6 +46,21 @@ pub struct ConnectConfig {
 }
 
 impl ConnectConfig {
+    /// Connect in plaintext.
+    ///
+    /// Only used by integration tests, which run the server in-process without
+    /// a TLS-terminating proxy. The CLI always connects over TLS.
+    #[doc(hidden)]
+    pub fn plaintext(host: &str, port: u16) -> Self {
+        Self {
+            host: host.to_string(),
+            port,
+            proxy: None,
+            tls: false,
+            path: upgrade::DEFAULT_PATH.to_string(),
+        }
+    }
+
     /// The server name used for the TLS handshake and certificate validation.
     fn server_name(&self) -> &str {
         &self.host
@@ -118,27 +134,13 @@ fn tls_connector() -> Result<TlsConnector> {
 
 /// Parse a `--to` URL into a connection config.
 ///
-/// Accepts `http://host[:port][/path]`, `https://host[:port][/path]`, or a
-/// bare `host[:port]`, which means plaintext on `default_port`. The scheme
-/// sets the default port (80 or 443) and whether TLS is used; the path
-/// defaults to `/bore`. IPv6 addresses must be wrapped in brackets,
-/// e.g. `https://[::1]:8443/bore`.
-pub fn parse_connect_config(
-    to: &str,
-    default_port: u16,
-    proxy: Option<Proxy>,
-) -> Result<ConnectConfig> {
-    let (scheme, rest) = match to.split_once("://") {
-        Some((scheme, rest)) => (Some(scheme), rest),
-        None => (None, to),
-    };
-    let (tls, default_port) = match scheme {
-        None => (false, default_port),
-        Some("http") => (false, 80),
-        Some("https") => (true, 443),
-        Some(other) => bail!("unsupported URL scheme {other:?}, use http or https"),
-    };
-
+/// Only `https://host[:port][/path]` is accepted; connections always use TLS.
+/// The port defaults to 443, the path to `/bore`. IPv6 addresses must be
+/// wrapped in brackets, e.g. `https://[::1]:8443/bore`.
+pub fn parse_connect_config(to: &str, proxy: Option<Proxy>) -> Result<ConnectConfig> {
+    let rest = to
+        .strip_prefix("https://")
+        .with_context(|| format!("the server URL must start with https://, got {to:?}"))?;
     let (authority, path) = match rest.split_once('/') {
         Some((authority, path)) => (authority, format!("/{path}")),
         None => (rest, upgrade::DEFAULT_PATH.to_string()),
@@ -148,13 +150,13 @@ pub fn parse_connect_config(
         "userinfo is not supported in {to:?}"
     );
 
-    let (host, port) = split_host_port(authority, default_port);
+    let (host, port) = split_host_port(authority, 443);
     ensure!(!host.is_empty(), "missing host in {to:?}");
     Ok(ConnectConfig {
         host,
         port,
         proxy,
-        tls,
+        tls: true,
         path,
     })
 }
@@ -224,7 +226,7 @@ mod tests {
 
     #[test]
     fn https_url_defaults_to_port_443_and_the_control_path() {
-        let cfg = parse_connect_config("https://relay.example.com", 7835, None).unwrap();
+        let cfg = parse_connect_config("https://relay.example.com", None).unwrap();
         assert!(cfg.tls);
         assert_eq!(cfg.port, 443);
         assert_eq!(cfg.path, "/bore");
@@ -232,52 +234,39 @@ mod tests {
     }
 
     #[test]
-    fn http_url_defaults_to_port_80() {
-        let cfg = parse_connect_config("http://relay.example.com", 7835, None).unwrap();
-        assert!(!cfg.tls);
-        assert_eq!(cfg.port, 80);
-    }
-
-    #[test]
     fn url_keeps_an_explicit_port_and_path() {
-        let cfg = parse_connect_config("https://relay.example.com:8443/ctl", 7835, None).unwrap();
+        let cfg = parse_connect_config("https://relay.example.com:8443/ctl", None).unwrap();
         assert_eq!(cfg.port, 8443);
         assert_eq!(cfg.path, "/ctl");
     }
 
     #[test]
-    fn bare_address_defaults_to_plain_control_port() {
-        let cfg = parse_connect_config("relay.example.com", 7835, None).unwrap();
-        assert!(!cfg.tls);
-        assert_eq!(cfg.port, 7835);
-        assert_eq!(cfg.path, "/bore");
-    }
-
-    #[test]
-    fn rejects_unknown_schemes() {
-        assert!(parse_connect_config("ftp://relay.example.com", 7835, None).is_err());
+    fn rejects_plain_http_and_bare_addresses() {
+        assert!(parse_connect_config("http://relay.example.com", None).is_err());
+        assert!(parse_connect_config("relay.example.com", None).is_err());
+        assert!(parse_connect_config("ftp://relay.example.com", None).is_err());
     }
 
     #[test]
     fn rejects_userinfo() {
-        assert!(parse_connect_config("https://user@relay.example.com", 7835, None).is_err());
+        assert!(parse_connect_config("https://user@relay.example.com", None).is_err());
     }
 
     #[test]
     fn host_header_omits_the_default_tls_port() {
-        let cfg = parse_connect_config("https://relay.example.com", 7835, None).unwrap();
+        let cfg = parse_connect_config("https://relay.example.com", None).unwrap();
         assert_eq!(cfg.host_header(), "relay.example.com");
     }
 
     #[test]
     fn host_header_keeps_non_default_ports() {
-        let cfg = parse_connect_config("https://relay.example.com:8443/bore", 7835, None).unwrap();
+        let cfg = parse_connect_config("https://relay.example.com:8443/bore", None).unwrap();
         assert_eq!(cfg.host_header(), "relay.example.com:8443");
     }
 
     #[test]
     fn host_header_brackets_ipv6() {
-        let cfg = parse_connect_config("https://[::1]:8443/bore", 7835, None).unwrap();
+        let cfg = parse_connect_config("https://[::1]:8443/bore", None).unwrap();
         assert_eq!(cfg.host, "::1");
         assert_eq!(cfg.host_header(), "[::1]:8443");
     }

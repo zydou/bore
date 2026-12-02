@@ -14,6 +14,10 @@ use uuid::Uuid;
 /// TCP port used for control connections with the server.
 pub const CONTROL_PORT: u16 = 7835;
 
+/// TCP port where the server accepts tunnel traffic forwarded by the reverse
+/// proxy. It is only reachable from the proxy, never exposed publicly.
+pub const TUNNEL_PORT: u16 = 7836;
+
 /// Maximum byte length for a JSON frame in the stream.
 pub const MAX_FRAME_LENGTH: usize = 256;
 
@@ -26,8 +30,9 @@ pub enum ClientMessage {
     /// Response to an authentication challenge from the server.
     Authenticate(String),
 
-    /// Initial client message specifying a port to forward.
-    Hello(u16),
+    /// Initial client message requesting a tunnel name. `None` asks the server
+    /// to generate a random name.
+    Hello(Option<String>),
 
     /// Accepts an incoming TCP connection, using this stream as a proxy.
     Accept(Uuid),
@@ -39,8 +44,14 @@ pub enum ServerMessage {
     /// Authentication challenge, sent as the first message, if enabled.
     Challenge(Uuid),
 
-    /// Response to a client's initial message, with actual public port.
-    Hello(u16),
+    /// Response to a client's initial message, with the tunnel's name and the
+    /// public URL it is reachable at.
+    Hello {
+        /// Name assigned to the tunnel.
+        name: String,
+        /// Public URL of the tunnel.
+        url: String,
+    },
 
     /// No-op used to test if the client is still reachable.
     Heartbeat,

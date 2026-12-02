@@ -17,8 +17,8 @@ pub const DEFAULT_PATH: &str = "/bore";
 /// Protocol name carried in the `Upgrade` header.
 pub const PROTOCOL: &str = "bore";
 
-/// Maximum size of the handshake header block.
-const MAX_HEADER_BYTES: usize = 8 * 1024;
+/// Maximum size of an HTTP header block, including tunnel requests.
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// Upgrade a client connection to the control protocol.
 pub async fn client<S>(stream: &mut S, host: &str, path: &str) -> Result<()>
@@ -103,7 +103,7 @@ where
 }
 
 /// Read an HTTP header block one byte at a time, so nothing past it is consumed.
-async fn read_headers<S>(stream: &mut S) -> Result<String>
+pub(crate) async fn read_headers<S>(stream: &mut S) -> Result<String>
 where
     S: AsyncRead + Unpin,
 {
@@ -126,6 +126,14 @@ where
         }
     }
     String::from_utf8(headers).context("handshake headers are not valid UTF-8")
+}
+
+/// Value of the first header with the given name, if present.
+pub(crate) fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    headers.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
 }
 
 /// Whether a header block carries `name` with `token` among its comma-separated values.

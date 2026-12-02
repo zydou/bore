@@ -1,9 +1,11 @@
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use bore_cli::{
-    client::Client, connect::parse_connect_config, server::Server, shared::CONTROL_PORT,
+    client::Client,
+    connect::ConnectConfig,
+    server::Server,
+    shared::{CONTROL_PORT, TUNNEL_PORT},
 };
 use lazy_static::lazy_static;
 use rstest::*;
@@ -12,26 +14,51 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tokio::time;
 
+/// Domain used by the in-process server for the tests.
+const DOMAIN: &str = "bore.test";
+
 lazy_static! {
     /// Guard to make sure that tests are run serially, not concurrently.
     static ref SERIAL_GUARD: Mutex<()> = Mutex::new(());
 }
 
-/// Spawn the server, giving some time for the control port TcpListener to start.
+/// Spawn the server, giving some time for its listeners to start.
 async fn spawn_server(secret: Option<&str>) {
-    tokio::spawn(Server::new(1024..=65535, secret).listen());
+    tokio::spawn(Server::new(secret, DOMAIN).listen());
     time::sleep(Duration::from_millis(50)).await;
 }
 
-/// Spawns a client with randomly assigned ports, returning the listener and remote address.
-async fn spawn_client(secret: Option<&str>) -> Result<(TcpListener, SocketAddr)> {
+/// Spawns a client with a randomly assigned local port, returning the listener
+/// and the name of the tunnel.
+async fn spawn_client(secret: Option<&str>) -> Result<(TcpListener, String)> {
     let listener = TcpListener::bind("localhost:0").await?;
     let local_port = listener.local_addr()?.port();
-    let connect = parse_connect_config("localhost", CONTROL_PORT, None)?;
-    let client = Client::new("localhost", local_port, connect, 0, secret).await?;
-    let remote_addr = ([127, 0, 0, 1], client.remote_port()).into();
+    let connect = ConnectConfig::plaintext("localhost", CONTROL_PORT);
+    let client = Client::new("localhost", local_port, connect, None, secret).await?;
+    let name = client.name().to_string();
     tokio::spawn(client.listen());
-    Ok((listener, remote_addr))
+    Ok((listener, name))
+}
+
+/// Connect to the tunnel listener like the reverse proxy does for a request to
+/// `https://{name}.{DOMAIN}`.
+async fn connect_tunnel(name: &str) -> std::io::Result<TcpStream> {
+    let mut stream = TcpStream::connect(("localhost", TUNNEL_PORT)).await?;
+    stream
+        .write_all(format!("GET / HTTP/1.1\r\nHost: {name}.{DOMAIN}\r\n\r\n").as_bytes())
+        .await?;
+    Ok(stream)
+}
+
+/// Read and discard an HTTP request head.
+async fn read_http_head(stream: &mut TcpStream) -> Result<()> {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).await?;
+        head.push(byte[0]);
+    }
+    Ok(())
 }
 
 #[rstest]
@@ -40,10 +67,11 @@ async fn basic_proxy(#[values(None, Some(""), Some("abc"))] secret: Option<&str>
     let _guard = SERIAL_GUARD.lock().await;
 
     spawn_server(secret).await;
-    let (listener, addr) = spawn_client(secret).await?;
+    let (listener, name) = spawn_client(secret).await?;
 
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await?;
+        read_http_head(&mut stream).await?;
         let mut buf = [0u8; 11];
         stream.read_exact(&mut buf).await?;
         assert_eq!(&buf, b"hello world");
@@ -52,7 +80,7 @@ async fn basic_proxy(#[values(None, Some(""), Some("abc"))] secret: Option<&str>
         anyhow::Ok(())
     });
 
-    let mut stream = TcpStream::connect(addr).await?;
+    let mut stream = connect_tunnel(&name).await?;
     stream.write_all(b"hello world").await?;
 
     let mut buf = [0u8; 25];
@@ -63,7 +91,7 @@ async fn basic_proxy(#[values(None, Some(""), Some("abc"))] secret: Option<&str>
     assert_eq!(stream.read(&mut buf).await?, 0);
 
     // Also ensure that additional connections do not produce any data.
-    let mut stream = TcpStream::connect(addr).await?;
+    let mut stream = connect_tunnel(&name).await?;
     assert_eq!(stream.read(&mut buf).await?, 0);
 
     Ok(())
@@ -86,13 +114,20 @@ async fn mismatched_secret(
 #[tokio::test]
 async fn invalid_address() -> Result<()> {
     // We don't need the serial guard for this test because it doesn't create a server.
+    for malformed in ["localhost:7835", "http://localhost:7835", "ftp://localhost"] {
+        assert!(
+            bore_cli::connect::parse_connect_config(malformed, None).is_err(),
+            "expected {malformed:?} to be rejected"
+        );
+    }
+
     async fn check_address(to: &str, use_secret: bool) -> Result<()> {
-        let connect = parse_connect_config(to, CONTROL_PORT, None)?;
+        let connect = bore_cli::connect::parse_connect_config(to, None)?;
         match Client::new(
             "localhost",
             5000,
             connect,
-            0,
+            None,
             use_secret.then_some("a secret"),
         )
         .await
@@ -102,12 +137,8 @@ async fn invalid_address() -> Result<()> {
         }
     }
     tokio::try_join!(
-        check_address("google.com", false),
-        check_address("google.com", true),
-        check_address("nonexistent.domain.for.demonstration", false),
-        check_address("nonexistent.domain.for.demonstration", true),
-        check_address("malformed !$uri$%", false),
-        check_address("malformed !$uri$%", true),
+        check_address("https://nonexistent.domain.for.demonstration", false),
+        check_address("https://nonexistent.domain.for.demonstration", true),
     )?;
     Ok(())
 }
@@ -132,23 +163,16 @@ async fn very_long_frame() -> Result<()> {
     panic!("did not exit after a 1 MB frame");
 }
 
-#[test]
-#[should_panic]
-fn empty_port_range() {
-    let min_port = 5000;
-    let max_port = 3000;
-    let _ = Server::new(min_port..=max_port, None);
-}
-
 #[tokio::test]
 async fn half_closed_tcp_stream() -> Result<()> {
     // Check that "half-closed" TCP streams will not result in spontaneous hangups.
     let _guard = SERIAL_GUARD.lock().await;
 
     spawn_server(None).await;
-    let (listener, addr) = spawn_client(None).await?;
+    let (listener, name) = spawn_client(None).await?;
 
-    let (mut cli, (mut srv, _)) = tokio::try_join!(TcpStream::connect(addr), listener.accept())?;
+    let (mut cli, (mut srv, _)) = tokio::try_join!(connect_tunnel(&name), listener.accept())?;
+    read_http_head(&mut srv).await?;
 
     // Send data before half-closing one of the streams.
     let mut buf = b"message before shutdown".to_vec();
