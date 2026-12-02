@@ -1,0 +1,223 @@
+---
+name: Release
+
+# Pull requests run lint and tests only. Pushes to `main` build, verify, and publish the moving
+# `nightly` release; `v*` tags publish that tag. `workflow_dispatch` builds the checked-out ref and
+# attaches it to the release named by the `release` input (default `nightly`).
+on:
+  push:
+    branches: [main]
+    tags: [v*]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        required: true
+        description: release to attach the binaries to
+        default: nightly
+        type: string
+
+# Publishing a release and its assets needs more than the read-only default token.
+permissions:
+  contents: write
+
+# A re-pushed tag or a second dispatch supersedes the run in flight for the same ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO: cargo
+  RUSTFLAGS: -D warnings
+  RUST_BACKTRACE: 1
+  # Pin the minimum macOS version so the darwin artifacts support macOS 13.x.
+  MACOSX_DEPLOYMENT_TARGET: "13.0"  # Only the apple-darwin targets consume this; the linux targets ignore it.
+
+jobs:
+  lint:
+    name: fmt & clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: cargo audit
+        run: cargo audit
+
+      # A v* tag is a release of a version, so the tag name must match the version the binary
+      # reports; a mismatch would ship binaries labelled with another release's number.
+      - name: tag version matches Cargo.toml
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate="$(cargo read-manifest --manifest-path Cargo.toml | grep -oP '"version":\s*"\K[^"]+')"
+          if [[ "$tag" != "$crate" ]]; then
+            echo "::error::tag v$tag does not match Cargo.toml version $crate — bump the version, commit, re-tag"
+            exit 1
+          fi
+
+  target:
+    # One job per (platform, ABI) pair. A target publishes its artifact only when its own test and
+    # build both succeed and the run is not a pull request. Releases are per-target, not atomic: if
+    # one target fails on a push, the ones that succeeded still publish and the failed one is simply
+    # absent from that release.
+    name: ${{ matrix.target }}
+    needs: [lint]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The `*-gnu` targets pin a minimum glibc via the `.2.18` target suffix. Without it zig
+          # silently targets whatever its own release defaults to, which can be newer than the 2.18
+          # the project documents. `*-musl` targets are fully static and need no pin.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            zig: true
+            zig_target: x86_64-unknown-linux-gnu.2.18
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            zig: true
+            zig_target: x86_64-unknown-linux-musl
+          # The aarch64-linux targets build on a native arm64 runner, so zigbuild needs no QEMU and
+          # the test binary runs natively on the runner.
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-26.04-arm
+            zig: true
+            zig_target: aarch64-unknown-linux-gnu.2.18
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-26.04-arm
+            zig: true
+            zig_target: aarch64-unknown-linux-musl
+          # The darwin targets build natively on mac runners with plain cargo — no zig, since the
+          # runner's arch already matches the target.
+          - target: x86_64-apple-darwin
+            runner: macos-26-intel
+            zig: false
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            zig: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # The linux targets build through cargo-zigbuild, which needs the `zig` compiler
+      # (linker/cross-libc provider) and the `cargo-zigbuild` wrapper that drives it. macOS builds
+      # natively with plain cargo and needs neither.
+      - name: Install zig
+        if: ${{ matrix.zig }}
+        uses: mlugg/setup-zig@v2
+
+      - name: Install cargo-zigbuild
+        if: ${{ matrix.zig }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: cache
+        uses: Swatinem/rust-cache@v2
+
+      # Plain `cargo test`, not `cargo zigbuild test`: `cargo zigbuild` only wraps `cargo build`.
+      # Every target here runs on a runner whose arch matches it, so each tests natively.
+      - name: Test ${{ matrix.target }}
+        run: cargo test --locked --all-targets --target ${{ matrix.target }}
+
+      # Everything below is skipped on pull requests: they get the test signal above without
+      # building or publishing anything.
+      - name: Build release binary
+        if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+        run: cargo ${{ matrix.zig && 'zigbuild' || 'build' }} --release --locked --target ${{ matrix.zig_target || matrix.target }}
+
+      - name: Verify Linux artifact
+        if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && matrix.zig }}
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/bore"
+          case "${{ matrix.target }}" in
+            *-linux-gnu)
+              # The `.2.18` suffix is the portability contract: fail if the binary needs newer symbols.
+              pin="${{ matrix.zig_target }}"
+              pin="${pin#*-linux-gnu.}"
+              max="$(readelf --version-info "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -V | tail -1)"
+              echo "highest required glibc: ${max:-none}; pin: $pin"
+              if [[ "$(printf '%s\n%s\n' "$pin" "$max" | sort -V | tail -1)" != "$pin" ]]; then
+                echo "artifact requires a newer glibc than the pinned $pin" >&2
+                exit 1
+              fi
+              ;;
+            *-linux-musl)
+              if ! file "$bin" | grep -q 'statically linked'; then
+                echo "musl artifact is not statically linked" >&2
+                exit 1
+              fi
+              ;;
+          esac
+
+      - name: Smoke test
+        if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+        run: target/${{ matrix.target }}/release/bore --version
+
+      - name: Package ${{ matrix.target }}
+        if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+        run: |
+          cd "target/${{ matrix.target }}/release"
+          tar -cJf "bore-${{ matrix.target }}.tar.xz" bore
+          mv "bore-${{ matrix.target }}.tar.xz" "$GITHUB_WORKSPACE/"
+
+      # A nightly reuses one `nightly` release, and the release action only sets the body when it is
+      # explicitly provided — otherwise the notes would stay frozen at the first nightly. Compute a
+      # body that tracks the commit so each nightly push refreshes the notes.
+      - name: Compute nightly notes
+        if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_type != 'tag' }}
+        run: |
+          {
+            echo "BODY<<EOF"
+            echo "[Automated build]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) of [$GITHUB_REPOSITORY@${GITHUB_SHA::7}]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA):"
+            echo
+            git log -1 --format=%B
+            echo "EOF"
+          } >> "$GITHUB_ENV"
+
+      - name: Release
+        if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+        env:
+          # A tag push releases that tag; a dispatch releases to the name given in the `release`
+          # input; any other push releases to nightly.
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || (github.event_name == 'workflow_dispatch' && inputs.release) || 'nightly' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          files: bore-${{ matrix.target }}.tar.xz
+          # Empty on a tag push (keeps the tag annotation as the notes); set on a nightly so the
+          # notes track the commit instead of freezing at the first nightly's.
+          body: ${{ env.BODY }}
+          # Point the release at this commit so a nightly's diff/notes reflect the latest push.
+          target_commitish: ${{ github.sha }}
+          # A nightly is a moving target, not a real release: keep it from being marked as the
+          # repo's "Latest" so it never shadows the latest `v*` tag.
+          make_latest: ${{ github.ref_type == 'tag' }}

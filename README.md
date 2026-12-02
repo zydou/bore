@@ -9,7 +9,7 @@ A modern, simple TCP tunnel in Rust that exposes local ports to a remote server,
 
 ```shell
 # Installation (requires Rust, see alternatives below)
-cargo install bore-cli
+cargo install --git https://github.com/zydou/bore bore-cli
 
 # On your local machine
 bore local 8000 --to https://bore.example.com/bore --name my-app
@@ -53,22 +53,22 @@ sudo emerge net-proxy/bore
 
 ### Binary Distribution
 
-Otherwise, the easiest way to install bore is from prebuilt binaries. These are available on the [releases page](https://github.com/ekzhang/bore/releases) for macOS, Windows, and Linux. Just unzip the appropriate file for your platform and move the `bore` executable into a folder on your PATH.
+The easiest way to install bore is from prebuilt binaries. Each push to `main` publishes a `nightly` release with Linux and macOS builds (amd64/arm64), and every `v*` tag publishes a versioned release. Just download the archive for your platform and move the `bore` executable into a folder on your PATH.
 
 ### Cargo
 
 You also can build `bore` from source using [Cargo](https://doc.rust-lang.org/cargo/), the Rust package manager. This command installs the `bore` binary at a user-accessible path.
 
 ```shell
-cargo install bore-cli
+cargo install --git https://github.com/zydou/bore bore-cli
 ```
 
 ### Docker
 
-We also publish versioned Docker images for each release. The image is built for an AMD 64-bit architecture. They're tagged with the specific version and allow you to run the statically-linked `bore` binary from a minimal "scratch" container.
+The `nightly` and versioned Docker images are built from the published x86_64 musl binary and run it in a minimal distroless container.
 
 ```shell
-docker run -it --init --rm --network host ekzhang/bore <ARGS>
+docker run -it --init --rm --network host ghcr.io/zydou/bore:nightly server --domain bore.example.com
 ```
 
 ## Detailed Usage

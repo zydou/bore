@@ -1,0 +1,9 @@
+---
+# actionlint v1.7.12 does not know the ubuntu-26.04(-arm) GitHub-hosted runner labels
+# and rejects them as unknown. Both are real GitHub-hosted runners, not self-hosted;
+# this key is actionlint's mechanism for teaching it a label it does not yet know.
+# Delete this file once actionlint knows the labels.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+    - ubuntu-26.04-arm
