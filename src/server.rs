@@ -75,13 +75,20 @@ impl Server {
 
     /// Start the server, listening for control and tunnel connections.
     pub async fn listen(self) -> Result<()> {
+        let control = TcpListener::bind((self.bind_addr, CONTROL_PORT)).await?;
+        let tunnel = TcpListener::bind((self.bind_addr, TUNNEL_PORT)).await?;
+        self.serve(control, tunnel).await
+    }
+
+    /// Serve on already-bound listeners.
+    ///
+    /// Tests use this with ephemeral ports so they never contend for the fixed
+    /// production ports and can run concurrently.
+    pub async fn serve(self, control: TcpListener, tunnel: TcpListener) -> Result<()> {
         let this = Arc::new(self);
-        let control = TcpListener::bind((this.bind_addr, CONTROL_PORT)).await?;
-        let tunnel = TcpListener::bind((this.bind_addr, TUNNEL_PORT)).await?;
         info!(
-            addr = ?this.bind_addr,
-            control_port = CONTROL_PORT,
-            tunnel_port = TUNNEL_PORT,
+            control = ?control.local_addr()?,
+            tunnel = ?tunnel.local_addr()?,
             "server listening"
         );
 

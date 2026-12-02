@@ -142,9 +142,22 @@ jobs:
       - name: cache
         uses: Swatinem/rust-cache@v2
 
+      # `cargo test` does not go through zigbuild, so the musl targets need a musl C compiler for
+      # the C dependencies (ring). The runner's arch matches the target, so the host `musl-gcc` is
+      # the right one.
+      - name: Install musl toolchain
+        if: ${{ endsWith(matrix.target, '-musl') }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
       # Plain `cargo test`, not `cargo zigbuild test`: `cargo zigbuild` only wraps `cargo build`.
       # Every target here runs on a runner whose arch matches it, so each tests natively.
       - name: Test ${{ matrix.target }}
+        env:
+          # Only the musl C dependencies need this; the build step below goes through zigbuild,
+          # which supplies its own compiler.
+          CC: ${{ endsWith(matrix.target, '-musl') && 'musl-gcc' || '' }}
         run: cargo test --locked --all-targets --target ${{ matrix.target }}
 
       # Everything below is skipped on pull requests: they get the test signal above without

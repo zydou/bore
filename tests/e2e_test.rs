@@ -1,52 +1,42 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use bore_cli::{
-    client::Client,
-    connect::ConnectConfig,
-    server::Server,
-    shared::{CONTROL_PORT, TUNNEL_PORT},
-};
-use lazy_static::lazy_static;
+use bore_cli::{client::Client, connect::ConnectConfig, server::Server};
 use rstest::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
 use tokio::time;
 
 /// Domain used by the in-process server for the tests.
 const DOMAIN: &str = "bore.test";
 
-lazy_static! {
-    /// Guard to make sure that tests are run serially, not concurrently.
-    static ref SERIAL_GUARD: Mutex<()> = Mutex::new(());
+/// A running test server and the ports it listens on.
+struct TestServer {
+    control_port: u16,
+    tunnel_port: u16,
 }
 
-/// Spawn the server and wait until its control port accepts connections.
+/// Spawn a server on ephemeral ports.
 ///
-/// Tests share the fixed control port, so a fixed sleep is not reliable: on a
-/// loaded machine the listener may not be bound yet when the client dials.
-async fn spawn_server(secret: Option<&str>) {
-    tokio::spawn(Server::new(secret, DOMAIN).listen());
-    let deadline = time::Instant::now() + Duration::from_secs(5);
-    while TcpStream::connect(("localhost", CONTROL_PORT))
-        .await
-        .is_err()
-    {
-        assert!(
-            time::Instant::now() < deadline,
-            "server did not start listening on port {CONTROL_PORT}"
-        );
-        time::sleep(Duration::from_millis(10)).await;
-    }
+/// Every test gets its own ports, so tests never contend for the fixed
+/// production ports and can run concurrently.
+async fn spawn_server(secret: Option<&str>) -> Result<TestServer> {
+    let control = TcpListener::bind("127.0.0.1:0").await?;
+    let tunnel = TcpListener::bind("127.0.0.1:0").await?;
+    let server = TestServer {
+        control_port: control.local_addr()?.port(),
+        tunnel_port: tunnel.local_addr()?.port(),
+    };
+    tokio::spawn(Server::new(secret, DOMAIN).serve(control, tunnel));
+    Ok(server)
 }
 
 /// Spawns a client with a randomly assigned local port, returning the listener
 /// and the name of the tunnel.
-async fn spawn_client(secret: Option<&str>) -> Result<(TcpListener, String)> {
+async fn spawn_client(server: &TestServer, secret: Option<&str>) -> Result<(TcpListener, String)> {
     let listener = TcpListener::bind("localhost:0").await?;
     let local_port = listener.local_addr()?.port();
-    let connect = ConnectConfig::plaintext("localhost", CONTROL_PORT);
+    let connect = ConnectConfig::plaintext("localhost", server.control_port);
     let client = Client::new("localhost", local_port, connect, None, secret).await?;
     let name = client.name().to_string();
     tokio::spawn(client.listen());
@@ -55,8 +45,8 @@ async fn spawn_client(secret: Option<&str>) -> Result<(TcpListener, String)> {
 
 /// Connect to the tunnel listener like the reverse proxy does for a request to
 /// `https://{name}.{DOMAIN}`.
-async fn connect_tunnel(name: &str) -> std::io::Result<TcpStream> {
-    let mut stream = TcpStream::connect(("localhost", TUNNEL_PORT)).await?;
+async fn connect_tunnel(server: &TestServer, name: &str) -> std::io::Result<TcpStream> {
+    let mut stream = TcpStream::connect(("localhost", server.tunnel_port)).await?;
     stream
         .write_all(format!("GET / HTTP/1.1\r\nHost: {name}.{DOMAIN}\r\n\r\n").as_bytes())
         .await?;
@@ -77,10 +67,8 @@ async fn read_http_head(stream: &mut TcpStream) -> Result<()> {
 #[rstest]
 #[tokio::test]
 async fn basic_proxy(#[values(None, Some(""), Some("abc"))] secret: Option<&str>) -> Result<()> {
-    let _guard = SERIAL_GUARD.lock().await;
-
-    spawn_server(secret).await;
-    let (listener, name) = spawn_client(secret).await?;
+    let server = spawn_server(secret).await?;
+    let (listener, name) = spawn_client(&server, secret).await?;
 
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await?;
@@ -93,7 +81,7 @@ async fn basic_proxy(#[values(None, Some(""), Some("abc"))] secret: Option<&str>
         anyhow::Ok(())
     });
 
-    let mut stream = connect_tunnel(&name).await?;
+    let mut stream = connect_tunnel(&server, &name).await?;
     stream.write_all(b"hello world").await?;
 
     let mut buf = [0u8; 25];
@@ -104,7 +92,7 @@ async fn basic_proxy(#[values(None, Some(""), Some("abc"))] secret: Option<&str>
     assert_eq!(stream.read(&mut buf).await?, 0);
 
     // Also ensure that additional connections do not produce any data.
-    let mut stream = connect_tunnel(&name).await?;
+    let mut stream = connect_tunnel(&server, &name).await?;
     assert_eq!(stream.read(&mut buf).await?, 0);
 
     Ok(())
@@ -117,16 +105,15 @@ async fn basic_proxy(#[values(None, Some(""), Some("abc"))] secret: Option<&str>
 async fn mismatched_secret(
     #[case] server_secret: Option<&str>,
     #[case] client_secret: Option<&str>,
-) {
-    let _guard = SERIAL_GUARD.lock().await;
-
-    spawn_server(server_secret).await;
-    assert!(spawn_client(client_secret).await.is_err());
+) -> Result<()> {
+    let server = spawn_server(server_secret).await?;
+    assert!(spawn_client(&server, client_secret).await.is_err());
+    Ok(())
 }
 
 #[tokio::test]
 async fn invalid_address() -> Result<()> {
-    // We don't need the serial guard for this test because it doesn't create a server.
+    // We don't need a server for this test.
     for malformed in ["localhost:7835", "http://localhost:7835", "ftp://localhost"] {
         assert!(
             bore_cli::connect::parse_connect_config(malformed, None).is_err(),
@@ -158,10 +145,8 @@ async fn invalid_address() -> Result<()> {
 
 #[tokio::test]
 async fn very_long_frame() -> Result<()> {
-    let _guard = SERIAL_GUARD.lock().await;
-
-    spawn_server(None).await;
-    let mut attacker = TcpStream::connect(("localhost", CONTROL_PORT)).await?;
+    let server = spawn_server(None).await?;
+    let mut attacker = TcpStream::connect(("localhost", server.control_port)).await?;
     // Complete the upgrade, then send an oversized frame.
     bore_cli::upgrade::client(&mut attacker, "localhost", "/bore").await?;
 
@@ -179,12 +164,11 @@ async fn very_long_frame() -> Result<()> {
 #[tokio::test]
 async fn half_closed_tcp_stream() -> Result<()> {
     // Check that "half-closed" TCP streams will not result in spontaneous hangups.
-    let _guard = SERIAL_GUARD.lock().await;
+    let server = spawn_server(None).await?;
+    let (listener, name) = spawn_client(&server, None).await?;
 
-    spawn_server(None).await;
-    let (listener, name) = spawn_client(None).await?;
-
-    let (mut cli, (mut srv, _)) = tokio::try_join!(connect_tunnel(&name), listener.accept())?;
+    let (mut cli, (mut srv, _)) =
+        tokio::try_join!(connect_tunnel(&server, &name), listener.accept())?;
     read_http_head(&mut srv).await?;
 
     // Send data before half-closing one of the streams.
