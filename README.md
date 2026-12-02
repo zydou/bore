@@ -159,9 +159,9 @@ Options:
 
 ## Protocol
 
-There is an implicit _control port_ at `7835`, used for creating new connections on demand. At initialization, the client sends a "Hello" message to the server on the TCP control port, asking to proxy a selected remote port. The server then responds with an acknowledgement and begins listening for external TCP connections.
+There is an implicit _control port_ at `7835`, used for creating new connections on demand. Every connection to it starts with an HTTP/1.1 upgrade request (`GET /bore` with `Upgrade: bore`), which the server answers with `101 Switching Protocols`; the byte stream after that carries the control protocol. At initialization, the client sends a "Hello" message to the server on the control port, asking to proxy a selected remote port. The server then responds with an acknowledgement and begins listening for external TCP connections.
 
-Whenever the server obtains a connection on the remote port, it generates a secure [UUID](https://en.wikipedia.org/wiki/Universally_unique_identifier) for that connection and sends it back to the client. The client then opens a separate TCP stream to the server and sends an "Accept" message containing the UUID on that stream. The server then proxies the two connections between each other.
+Whenever the server obtains a connection on the remote port, it generates a secure [UUID](https://en.wikipedia.org/wiki/Universally_unique_identifier) for that connection and sends it back to the client. The client then opens a separate control connection to the server and sends an "Accept" message containing the UUID on that stream. The server then proxies the two connections between each other.
 
 For correctness reasons and to avoid memory leaks, incoming connections are only stored by the server for up to 10 seconds before being discarded if the client does not accept them.
 
