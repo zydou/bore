@@ -1,13 +1,15 @@
 //! Connection helpers for the `bore` client.
 //!
-//! A client can reach the server directly or through an HTTP CONNECT proxy,
-//! optionally wrapping the resulting connection in TLS. The control connection
-//! is then upgraded with an HTTP/1.1 `Upgrade` request, so the server can sit
-//! behind an ordinary HTTP reverse proxy instead of exposing its control port.
+//! The server address is a URL: `https://host[:port][/path]` connects through
+//! TLS, `http://host[:port][/path]` connects in plaintext, and a bare
+//! `host[:port]` means plaintext on the control port. In every case the client
+//! upgrades the connection with an HTTP/1.1 `Upgrade` request, so the server
+//! can sit behind an ordinary HTTP reverse proxy instead of exposing its
+//! control port.
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -26,7 +28,7 @@ pub type Stream = Either<TcpStream, tokio_rustls::client::TlsStream<TcpStream>>;
 /// Parameters for establishing a connection to the server.
 #[derive(Clone)]
 pub struct ConnectConfig {
-    /// Destination host of the server.
+    /// Destination host of the server, without IPv6 brackets.
     pub host: String,
 
     /// Destination port of the server.
@@ -38,46 +40,25 @@ pub struct ConnectConfig {
     /// Whether to wrap the connection in TLS.
     pub tls: bool,
 
-    /// Optional SNI / certificate hostname override. Defaults to `host`.
-    pub tls_host: Option<String>,
-
     /// Path of the server's control endpoint.
     pub path: String,
 }
 
 impl ConnectConfig {
-    /// Create a new connection config.
-    pub fn new(
-        host: impl Into<String>,
-        port: u16,
-        proxy: Option<Proxy>,
-        tls: bool,
-        tls_host: Option<String>,
-    ) -> Self {
-        Self {
-            host: host.into(),
-            port,
-            proxy,
-            tls,
-            tls_host,
-            path: upgrade::DEFAULT_PATH.to_string(),
-        }
-    }
-
     /// The server name used for the TLS handshake and certificate validation.
     fn server_name(&self) -> &str {
-        self.tls_host.as_deref().unwrap_or(&self.host)
+        &self.host
     }
 
     /// The value of the `Host` header sent with the upgrade request.
     fn host_header(&self) -> String {
-        let name = self.server_name();
-        let name = if name.contains(':') && !name.starts_with('[') {
-            format!("[{name}]")
+        let name = if self.host.contains(':') {
+            format!("[{}]", self.host)
         } else {
-            name.to_string()
+            self.host.clone()
         };
-        if self.port == 443 {
+        let default_port = if self.tls { 443 } else { 80 };
+        if self.port == default_port {
             name
         } else {
             format!("{name}:{}", self.port)
@@ -135,26 +116,52 @@ fn tls_connector() -> Result<TlsConnector> {
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
-/// Parse a `--to` value into a connection config.
+/// Parse a `--to` URL into a connection config.
 ///
-/// Accepts either `host` or `host:port`. The default port is 443 with TLS
-/// (where a reverse proxy terminates it) and `default_port` otherwise. IPv6
-/// addresses must be wrapped in brackets, e.g. `[::1]:7835`.
+/// Accepts `http://host[:port][/path]`, `https://host[:port][/path]`, or a
+/// bare `host[:port]`, which means plaintext on `default_port`. The scheme
+/// sets the default port (80 or 443) and whether TLS is used; the path
+/// defaults to `/bore`. IPv6 addresses must be wrapped in brackets,
+/// e.g. `https://[::1]:8443/bore`.
 pub fn parse_connect_config(
     to: &str,
     default_port: u16,
     proxy: Option<Proxy>,
-    tls: bool,
-    tls_host: Option<String>,
-) -> ConnectConfig {
-    let default_port = if tls { 443 } else { default_port };
-    let (host, port) = split_host_port(to, default_port);
-    let tls_host = tls_host
-        .or_else(|| (tls && host.parse::<std::net::IpAddr>().is_ok()).then(|| host.clone()));
-    ConnectConfig::new(host, port, proxy, tls, tls_host)
+) -> Result<ConnectConfig> {
+    let (scheme, rest) = match to.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, to),
+    };
+    let (tls, default_port) = match scheme {
+        None => (false, default_port),
+        Some("http") => (false, 80),
+        Some("https") => (true, 443),
+        Some(other) => bail!("unsupported URL scheme {other:?}, use http or https"),
+    };
+
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, upgrade::DEFAULT_PATH.to_string()),
+    };
+    ensure!(
+        !authority.contains('@'),
+        "userinfo is not supported in {to:?}"
+    );
+
+    let (host, port) = split_host_port(authority, default_port);
+    ensure!(!host.is_empty(), "missing host in {to:?}");
+    Ok(ConnectConfig {
+        host,
+        port,
+        proxy,
+        tls,
+        path,
+    })
 }
 
 /// Split `host:port` into its parts, defaulting the port to `default_port`.
+///
+/// IPv6 brackets are removed from the returned host.
 fn split_host_port(to: &str, default_port: u16) -> (String, u16) {
     // Bracketed IPv6 address, optionally with a port.
     if let Some(rest) = to.strip_prefix('[') {
@@ -163,7 +170,7 @@ fn split_host_port(to: &str, default_port: u16) -> (String, u16) {
                 .strip_prefix(':')
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(default_port);
-            return (format!("[{host}]"), port);
+            return (host.to_string(), port);
         }
     }
 
@@ -202,15 +209,12 @@ mod tests {
 
     #[test]
     fn splits_bracketed_ipv6_with_port() {
-        assert_eq!(
-            split_host_port("[::1]:443", 7835),
-            ("[::1]".to_string(), 443)
-        );
+        assert_eq!(split_host_port("[::1]:443", 7835), ("::1".to_string(), 443));
     }
 
     #[test]
     fn keeps_bracketed_ipv6_without_port() {
-        assert_eq!(split_host_port("[::1]", 7835), ("[::1]".to_string(), 7835));
+        assert_eq!(split_host_port("[::1]", 7835), ("::1".to_string(), 7835));
     }
 
     #[test]
@@ -219,44 +223,62 @@ mod tests {
     }
 
     #[test]
-    fn tls_host_defaults_to_ip() {
-        let cfg = parse_connect_config("127.0.0.1:443", 7835, None, true, None);
-        assert_eq!(cfg.tls_host.as_deref(), Some("127.0.0.1"));
-    }
-
-    #[test]
-    fn tls_host_left_unset_for_dns_names() {
-        let cfg = parse_connect_config("relay.example.com:443", 7835, None, true, None);
-        assert_eq!(cfg.tls_host, None);
-    }
-
-    #[test]
-    fn tls_defaults_to_port_443() {
-        let cfg = parse_connect_config("relay.example.com", 7835, None, true, None);
+    fn https_url_defaults_to_port_443_and_the_control_path() {
+        let cfg = parse_connect_config("https://relay.example.com", 7835, None).unwrap();
+        assert!(cfg.tls);
         assert_eq!(cfg.port, 443);
+        assert_eq!(cfg.path, "/bore");
+        assert_eq!(cfg.host, "relay.example.com");
     }
 
     #[test]
-    fn plain_tcp_defaults_to_the_control_port() {
-        let cfg = parse_connect_config("relay.example.com", 7835, None, false, None);
-        assert_eq!(cfg.port, 7835);
+    fn http_url_defaults_to_port_80() {
+        let cfg = parse_connect_config("http://relay.example.com", 7835, None).unwrap();
+        assert!(!cfg.tls);
+        assert_eq!(cfg.port, 80);
     }
 
     #[test]
-    fn explicit_port_wins_over_the_tls_default() {
-        let cfg = parse_connect_config("relay.example.com:8443", 7835, None, true, None);
+    fn url_keeps_an_explicit_port_and_path() {
+        let cfg = parse_connect_config("https://relay.example.com:8443/ctl", 7835, None).unwrap();
         assert_eq!(cfg.port, 8443);
+        assert_eq!(cfg.path, "/ctl");
+    }
+
+    #[test]
+    fn bare_address_defaults_to_plain_control_port() {
+        let cfg = parse_connect_config("relay.example.com", 7835, None).unwrap();
+        assert!(!cfg.tls);
+        assert_eq!(cfg.port, 7835);
+        assert_eq!(cfg.path, "/bore");
+    }
+
+    #[test]
+    fn rejects_unknown_schemes() {
+        assert!(parse_connect_config("ftp://relay.example.com", 7835, None).is_err());
+    }
+
+    #[test]
+    fn rejects_userinfo() {
+        assert!(parse_connect_config("https://user@relay.example.com", 7835, None).is_err());
     }
 
     #[test]
     fn host_header_omits_the_default_tls_port() {
-        let cfg = parse_connect_config("relay.example.com:443", 7835, None, true, None);
+        let cfg = parse_connect_config("https://relay.example.com", 7835, None).unwrap();
         assert_eq!(cfg.host_header(), "relay.example.com");
     }
 
     #[test]
     fn host_header_keeps_non_default_ports() {
-        let cfg = parse_connect_config("relay.example.com:8443", 7835, None, true, None);
+        let cfg = parse_connect_config("https://relay.example.com:8443/bore", 7835, None).unwrap();
         assert_eq!(cfg.host_header(), "relay.example.com:8443");
+    }
+
+    #[test]
+    fn host_header_brackets_ipv6() {
+        let cfg = parse_connect_config("https://[::1]:8443/bore", 7835, None).unwrap();
+        assert_eq!(cfg.host, "::1");
+        assert_eq!(cfg.host_header(), "[::1]:8443");
     }
 }

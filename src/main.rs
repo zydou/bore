@@ -27,8 +27,9 @@ enum Command {
         #[clap(short, long, value_name = "HOST", default_value = "localhost")]
         local_host: String,
 
-        /// Address of the remote server to expose local ports to.
-        /// Accepts `host` or `host:port`; defaults to port 443 with `--tls`, else 7835.
+        /// URL of the remote server, e.g. `https://relay.example.com/bore`.
+        /// Accepts `https://host[:port][/path]`, `http://host[:port][/path]`,
+        /// or a bare `host[:port]` for plaintext on the control port (7835).
         #[clap(short, long, env = "BORE_SERVER")]
         to: String,
 
@@ -44,18 +45,6 @@ enum Command {
         /// The destination is resolved by the proxy.
         #[clap(long, env = "BORE_PROXY")]
         proxy: Option<String>,
-
-        /// Connect to the server over TLS (e.g. through a TLS-terminating proxy).
-        #[clap(long, env = "BORE_TLS")]
-        tls: bool,
-
-        /// SNI / certificate hostname to use for TLS, defaults to the `--to` host.
-        #[clap(long, env = "BORE_TLS_HOST")]
-        tls_host: Option<String>,
-
-        /// HTTP path of the server's control endpoint.
-        #[clap(long, env = "BORE_PATH", default_value = bore_cli::upgrade::DEFAULT_PATH)]
-        path: String,
     },
 
     /// Runs the remote proxy server.
@@ -92,13 +81,9 @@ async fn run(command: Command) -> Result<()> {
             port,
             secret,
             proxy,
-            tls,
-            tls_host,
-            path,
         } => {
             let proxy = proxy.as_deref().map(Proxy::parse).transpose()?;
-            let mut connect = parse_connect_config(&to, CONTROL_PORT, proxy, tls, tls_host);
-            connect.path = path;
+            let connect = parse_connect_config(&to, CONTROL_PORT, proxy)?;
             let client =
                 Client::new(&local_host, local_port, connect, port, secret.as_deref()).await?;
             client.listen().await?;

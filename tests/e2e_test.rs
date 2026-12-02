@@ -27,7 +27,7 @@ async fn spawn_server(secret: Option<&str>) {
 async fn spawn_client(secret: Option<&str>) -> Result<(TcpListener, SocketAddr)> {
     let listener = TcpListener::bind("localhost:0").await?;
     let local_port = listener.local_addr()?.port();
-    let connect = parse_connect_config("localhost", CONTROL_PORT, None, false, None);
+    let connect = parse_connect_config("localhost", CONTROL_PORT, None)?;
     let client = Client::new("localhost", local_port, connect, 0, secret).await?;
     let remote_addr = ([127, 0, 0, 1], client.remote_port()).into();
     tokio::spawn(client.listen());
@@ -87,7 +87,7 @@ async fn mismatched_secret(
 async fn invalid_address() -> Result<()> {
     // We don't need the serial guard for this test because it doesn't create a server.
     async fn check_address(to: &str, use_secret: bool) -> Result<()> {
-        let connect = parse_connect_config(to, CONTROL_PORT, None, false, None);
+        let connect = parse_connect_config(to, CONTROL_PORT, None)?;
         match Client::new(
             "localhost",
             5000,
