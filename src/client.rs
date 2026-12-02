@@ -109,7 +109,9 @@ impl Client {
             auth.client_handshake(&mut remote_conn).await?;
         }
         remote_conn.send(ClientMessage::Accept(id)).await?;
-        let mut local_conn = crate::connect::connect_tcp(&self.local_host, self.local_port).await?;
+        // Connections to the local service are never routed through the proxy.
+        let mut local_conn =
+            crate::connect::connect_tcp(&self.local_host, self.local_port, None).await?;
         let mut parts = remote_conn.into_parts();
         debug_assert!(parts.write_buf.is_empty(), "framed write buffer not empty");
         local_conn.write_all(&parts.read_buf).await?; // mostly of the cases, this will be empty

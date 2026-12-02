@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use anyhow::Result;
 use bore_cli::client::Client;
 use bore_cli::connect::parse_connect_config;
+use bore_cli::proxy::Proxy;
 use bore_cli::server::Server;
 use bore_cli::shared::CONTROL_PORT;
 use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
@@ -38,6 +39,11 @@ enum Command {
         /// Optional secret for authentication.
         #[clap(short, long, env = "BORE_SECRET", hide_env_values = true)]
         secret: Option<String>,
+
+        /// Optional HTTP proxy to reach the server, e.g. http://127.0.0.1:8080.
+        /// The destination is resolved by the proxy.
+        #[clap(long, env = "BORE_PROXY")]
+        proxy: Option<String>,
 
         /// Connect to the server over TLS (e.g. through a TLS-terminating proxy).
         #[clap(long, env = "BORE_TLS")]
@@ -81,10 +87,12 @@ async fn run(command: Command) -> Result<()> {
             to,
             port,
             secret,
+            proxy,
             tls,
             tls_host,
         } => {
-            let connect = parse_connect_config(&to, CONTROL_PORT, tls, tls_host);
+            let proxy = proxy.as_deref().map(Proxy::parse).transpose()?;
+            let connect = parse_connect_config(&to, CONTROL_PORT, proxy, tls, tls_host);
             let client =
                 Client::new(&local_host, local_port, connect, port, secret.as_deref()).await?;
             client.listen().await?;

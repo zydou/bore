@@ -1,9 +1,9 @@
 //! Connection helpers for the `bore` client.
 //!
-//! The client can talk to the server either in plain TCP or wrapped in TLS.
-//! TLS is useful when the server's control port is only reachable through a
-//! TLS-terminating reverse proxy (for example on port 443) instead of being
-//! exposed directly on the public internet.
+//! A client can reach the server directly or through an HTTP CONNECT proxy,
+//! optionally wrapping the resulting connection in TLS. TLS is useful when the
+//! server's control port is only reachable through a TLS-terminating reverse
+//! proxy (for example on port 443) instead of being exposed directly.
 
 use std::sync::Arc;
 
@@ -15,6 +15,7 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 use tokio_util::either::Either;
 
+use crate::proxy::Proxy;
 use crate::shared::NETWORK_TIMEOUT;
 
 /// A client transport that is either a plain TCP stream or a TLS stream on top
@@ -30,6 +31,9 @@ pub struct ConnectConfig {
     /// Destination port of the server.
     pub port: u16,
 
+    /// Optional HTTP CONNECT proxy used to reach the server.
+    pub proxy: Option<Proxy>,
+
     /// Whether to wrap the connection in TLS.
     pub tls: bool,
 
@@ -39,10 +43,17 @@ pub struct ConnectConfig {
 
 impl ConnectConfig {
     /// Create a new connection config.
-    pub fn new(host: impl Into<String>, port: u16, tls: bool, tls_host: Option<String>) -> Self {
+    pub fn new(
+        host: impl Into<String>,
+        port: u16,
+        proxy: Option<Proxy>,
+        tls: bool,
+        tls_host: Option<String>,
+    ) -> Self {
         Self {
             host: host.into(),
             port,
+            proxy,
             tls,
             tls_host,
         }
@@ -54,9 +65,9 @@ impl ConnectConfig {
     }
 }
 
-/// Connect to the server, optionally over TLS.
+/// Connect to the server, optionally through a proxy and over TLS.
 pub async fn connect(config: &ConnectConfig) -> Result<Stream> {
-    let tcp = connect_tcp(&config.host, config.port).await?;
+    let tcp = connect_tcp(&config.host, config.port, config.proxy.as_ref()).await?;
     if !config.tls {
         return Ok(Either::Left(tcp));
     }
@@ -71,13 +82,19 @@ pub async fn connect(config: &ConnectConfig) -> Result<Stream> {
     Ok(Either::Right(stream))
 }
 
-/// Connect a plain TCP stream to the given host and port.
-pub async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream> {
-    match timeout(NETWORK_TIMEOUT, TcpStream::connect((host, port))).await {
-        Ok(res) => res,
-        Err(err) => Err(err.into()),
+/// Open a TCP connection to the destination, through the proxy if one is set.
+///
+/// Connections to the local service being forwarded are always direct, so they
+/// call [`connect_tcp`] with `None`.
+pub async fn connect_tcp(host: &str, port: u16, proxy: Option<&Proxy>) -> Result<TcpStream> {
+    match proxy {
+        Some(proxy) => proxy.connect(host, port).await,
+        None => match timeout(NETWORK_TIMEOUT, TcpStream::connect((host, port))).await {
+            Ok(res) => res,
+            Err(err) => Err(err.into()),
+        }
+        .with_context(|| format!("could not connect to {host}:{port}")),
     }
-    .with_context(|| format!("could not connect to {host}:{port}"))
 }
 
 fn tls_connector() -> Result<TlsConnector> {
@@ -96,13 +113,14 @@ fn tls_connector() -> Result<TlsConnector> {
 pub fn parse_connect_config(
     to: &str,
     default_port: u16,
+    proxy: Option<Proxy>,
     tls: bool,
     tls_host: Option<String>,
 ) -> ConnectConfig {
     let (host, port) = split_host_port(to, default_port);
     let tls_host = tls_host
         .or_else(|| (tls && host.parse::<std::net::IpAddr>().is_ok()).then(|| host.clone()));
-    ConnectConfig::new(host, port, tls, tls_host)
+    ConnectConfig::new(host, port, proxy, tls, tls_host)
 }
 
 /// Split `host:port` into its parts, defaulting the port to `default_port`.
@@ -171,13 +189,13 @@ mod tests {
 
     #[test]
     fn tls_host_defaults_to_ip() {
-        let cfg = parse_connect_config("127.0.0.1:443", 7835, true, None);
+        let cfg = parse_connect_config("127.0.0.1:443", 7835, None, true, None);
         assert_eq!(cfg.tls_host.as_deref(), Some("127.0.0.1"));
     }
 
     #[test]
     fn tls_host_left_unset_for_dns_names() {
-        let cfg = parse_connect_config("relay.example.com:443", 7835, true, None);
+        let cfg = parse_connect_config("relay.example.com:443", 7835, None, true, None);
         assert_eq!(cfg.tls_host, None);
     }
 }
