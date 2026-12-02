@@ -137,8 +137,9 @@ fn tls_connector() -> Result<TlsConnector> {
 
 /// Parse a `--to` value into a connection config.
 ///
-/// Accepts either `host` (port defaults to `default_port`) or `host:port`.
-/// IPv6 addresses must be wrapped in brackets, e.g. `[::1]:7835`.
+/// Accepts either `host` or `host:port`. The default port is 443 with TLS
+/// (where a reverse proxy terminates it) and `default_port` otherwise. IPv6
+/// addresses must be wrapped in brackets, e.g. `[::1]:7835`.
 pub fn parse_connect_config(
     to: &str,
     default_port: u16,
@@ -146,6 +147,7 @@ pub fn parse_connect_config(
     tls: bool,
     tls_host: Option<String>,
 ) -> ConnectConfig {
+    let default_port = if tls { 443 } else { default_port };
     let (host, port) = split_host_port(to, default_port);
     let tls_host = tls_host
         .or_else(|| (tls && host.parse::<std::net::IpAddr>().is_ok()).then(|| host.clone()));
@@ -226,6 +228,24 @@ mod tests {
     fn tls_host_left_unset_for_dns_names() {
         let cfg = parse_connect_config("relay.example.com:443", 7835, None, true, None);
         assert_eq!(cfg.tls_host, None);
+    }
+
+    #[test]
+    fn tls_defaults_to_port_443() {
+        let cfg = parse_connect_config("relay.example.com", 7835, None, true, None);
+        assert_eq!(cfg.port, 443);
+    }
+
+    #[test]
+    fn plain_tcp_defaults_to_the_control_port() {
+        let cfg = parse_connect_config("relay.example.com", 7835, None, false, None);
+        assert_eq!(cfg.port, 7835);
+    }
+
+    #[test]
+    fn explicit_port_wins_over_the_tls_default() {
+        let cfg = parse_connect_config("relay.example.com:8443", 7835, None, true, None);
+        assert_eq!(cfg.port, 8443);
     }
 
     #[test]

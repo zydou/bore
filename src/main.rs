@@ -28,7 +28,7 @@ enum Command {
         local_host: String,
 
         /// Address of the remote server to expose local ports to.
-        /// Accepts `host` or `host:port`; defaults to port 7835.
+        /// Accepts `host` or `host:port`; defaults to port 443 with `--tls`, else 7835.
         #[clap(short, long, env = "BORE_SERVER")]
         to: String,
 
