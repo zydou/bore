@@ -52,7 +52,9 @@ where
 /// Accept an upgraded connection on the server.
 ///
 /// The request path is not checked, so the endpoint works both when a proxy
-/// forwards the path verbatim and when it strips a prefix first.
+/// forwards the path verbatim and when it strips a prefix first. A request
+/// that is not an upgrade is answered with a short error response, which keeps
+/// probes and stray browser visits from looking like a broken backend.
 pub async fn server<S>(stream: &mut S) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -63,22 +65,31 @@ where
     let method = parts.next().unwrap_or_default();
     let _path = parts.next().unwrap_or_default();
     let version = parts.next().unwrap_or_default();
-    ensure!(
-        method == "GET",
-        "expected a GET request, got {request_line:?}"
-    );
-    ensure!(
-        version.starts_with("HTTP/1."),
-        "unsupported HTTP version in {request_line:?}"
-    );
-    ensure!(
-        header_has(&request, "connection", "upgrade"),
-        "missing Connection: Upgrade"
-    );
-    ensure!(
-        header_has(&request, "upgrade", PROTOCOL),
-        "missing Upgrade: {PROTOCOL}"
-    );
+    let reason = if method != "GET" {
+        Some("expected a GET request")
+    } else if !version.starts_with("HTTP/1.") {
+        Some("unsupported HTTP version")
+    } else if !header_has(&request, "connection", "upgrade") {
+        Some("missing Connection: Upgrade")
+    } else if !header_has(&request, "upgrade", PROTOCOL) {
+        Some("missing or unexpected Upgrade protocol")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        let response = format!(
+            "HTTP/1.1 400 Bad Request\r\n\
+             Connection: close\r\n\
+             Content-Type: text/plain\r\n\
+             Content-Length: {}\r\n\
+             \r\n\
+             {reason}\n",
+            reason.len() + 1
+        );
+        stream.write_all(response.as_bytes()).await?;
+        stream.flush().await?;
+        bail!("{reason}");
+    }
 
     let response = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
@@ -168,5 +179,8 @@ mod tests {
         .unwrap();
 
         assert!(server_task.await.unwrap());
+        let mut response = Vec::new();
+        cli.read_to_end(&mut response).await.unwrap();
+        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 400 Bad Request"));
     }
 }
