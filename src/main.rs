@@ -1,7 +1,10 @@
 use std::net::IpAddr;
 
 use anyhow::Result;
-use bore_cli::{client::Client, server::Server};
+use bore_cli::client::Client;
+use bore_cli::connect::parse_connect_config;
+use bore_cli::server::Server;
+use bore_cli::shared::CONTROL_PORT;
 use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 
 #[derive(Parser, Debug)]
@@ -24,6 +27,7 @@ enum Command {
         local_host: String,
 
         /// Address of the remote server to expose local ports to.
+        /// Accepts `host` or `host:port`; defaults to port 7835.
         #[clap(short, long, env = "BORE_SERVER")]
         to: String,
 
@@ -34,6 +38,14 @@ enum Command {
         /// Optional secret for authentication.
         #[clap(short, long, env = "BORE_SECRET", hide_env_values = true)]
         secret: Option<String>,
+
+        /// Connect to the server over TLS (e.g. through a TLS-terminating proxy).
+        #[clap(long, env = "BORE_TLS")]
+        tls: bool,
+
+        /// SNI / certificate hostname to use for TLS, defaults to the `--to` host.
+        #[clap(long, env = "BORE_TLS_HOST")]
+        tls_host: Option<String>,
     },
 
     /// Runs the remote proxy server.
@@ -69,8 +81,12 @@ async fn run(command: Command) -> Result<()> {
             to,
             port,
             secret,
+            tls,
+            tls_host,
         } => {
-            let client = Client::new(&local_host, local_port, &to, port, secret.as_deref()).await?;
+            let connect = parse_connect_config(&to, CONTROL_PORT, tls, tls_host);
+            let client =
+                Client::new(&local_host, local_port, connect, port, secret.as_deref()).await?;
             client.listen().await?;
         }
         Command::Server {

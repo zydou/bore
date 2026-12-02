@@ -2,21 +2,22 @@
 
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
-use tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout};
+use anyhow::{bail, Result};
+use tokio::io::AsyncWriteExt;
 use tracing::{error, info, info_span, warn, Instrument};
 use uuid::Uuid;
 
 use crate::auth::Authenticator;
-use crate::shared::{ClientMessage, Delimited, ServerMessage, CONTROL_PORT, NETWORK_TIMEOUT};
+use crate::connect::{connect, ConnectConfig, Stream};
+use crate::shared::{ClientMessage, Delimited, ServerMessage};
 
 /// State structure for the client.
 pub struct Client {
     /// Control connection to the server.
-    conn: Option<Delimited<TcpStream>>,
+    conn: Option<Delimited<Stream>>,
 
-    /// Destination address of the server.
-    to: String,
+    /// How to connect to the server (host, port, TLS).
+    connect: ConnectConfig,
 
     // Local host that is forwarded.
     local_host: String,
@@ -36,11 +37,11 @@ impl Client {
     pub async fn new(
         local_host: &str,
         local_port: u16,
-        to: &str,
+        connect: ConnectConfig,
         port: u16,
         secret: Option<&str>,
     ) -> Result<Self> {
-        let mut stream = Delimited::new(connect_with_timeout(to, CONTROL_PORT).await?);
+        let mut stream = Delimited::new(connect_stream(&connect).await?);
         let auth = secret.map(Authenticator::new);
         if let Some(auth) = &auth {
             auth.client_handshake(&mut stream).await?;
@@ -57,11 +58,11 @@ impl Client {
             None => bail!("unexpected EOF"),
         };
         info!(remote_port, "connected to server");
-        info!("listening at {to}:{remote_port}");
+        info!("listening at {}:{}", connect.host, remote_port);
 
         Ok(Client {
             conn: Some(stream),
-            to: to.to_string(),
+            connect,
             local_host: local_host.to_string(),
             local_port,
             remote_port,
@@ -103,13 +104,12 @@ impl Client {
     }
 
     async fn handle_connection(&self, id: Uuid) -> Result<()> {
-        let mut remote_conn =
-            Delimited::new(connect_with_timeout(&self.to[..], CONTROL_PORT).await?);
+        let mut remote_conn = Delimited::new(connect_stream(&self.connect).await?);
         if let Some(auth) = &self.auth {
             auth.client_handshake(&mut remote_conn).await?;
         }
         remote_conn.send(ClientMessage::Accept(id)).await?;
-        let mut local_conn = connect_with_timeout(&self.local_host, self.local_port).await?;
+        let mut local_conn = crate::connect::connect_tcp(&self.local_host, self.local_port).await?;
         let mut parts = remote_conn.into_parts();
         debug_assert!(parts.write_buf.is_empty(), "framed write buffer not empty");
         local_conn.write_all(&parts.read_buf).await?; // mostly of the cases, this will be empty
@@ -118,10 +118,7 @@ impl Client {
     }
 }
 
-async fn connect_with_timeout(to: &str, port: u16) -> Result<TcpStream> {
-    match timeout(NETWORK_TIMEOUT, TcpStream::connect((to, port))).await {
-        Ok(res) => res,
-        Err(err) => Err(err.into()),
-    }
-    .with_context(|| format!("could not connect to {to}:{port}"))
+/// Connect to the server using the configured transport.
+async fn connect_stream(config: &ConnectConfig) -> Result<Stream> {
+    connect(config).await
 }

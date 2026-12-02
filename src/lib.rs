@@ -17,5 +17,6 @@
 
 pub mod auth;
 pub mod client;
+pub mod connect;
 pub mod server;
 pub mod shared;
