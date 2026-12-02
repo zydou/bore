@@ -33,7 +33,7 @@ panic = "abort"
 [dependencies]
 anyhow = { version = "1.0.56", features = ["backtrace"] }
 clap = { version = "4.0.22", features = ["derive", "env"] }
-dashmap = "5.2.0"
+dashmap = "6.2.1"
 fastrand = "1.9.0"
 futures-util = { version = "0.3.21", features = ["sink"] }
 hex = "0.4.3"
